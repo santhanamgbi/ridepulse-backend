@@ -100,6 +100,8 @@ def init_db() -> None:
 
 def validate_indian_phone(phone: str) -> str:
     cleaned = phone.strip()
+    if "@" in cleaned:
+        cleaned = cleaned.split("@", 1)[0].strip()
     if cleaned.startswith("+91"):
         cleaned = cleaned[3:].strip()
     elif len(cleaned) == 12 and cleaned.startswith("91"):
@@ -191,7 +193,9 @@ app.add_middleware(
 
 
 class LoginRequest(BaseModel):
-    username: str
+    username: Optional[str] = None
+    email: Optional[str] = None
+    phone: Optional[str] = None
     password: str
     deviceId: Optional[str] = None
     device_id: Optional[str] = None
@@ -223,10 +227,9 @@ def healthz() -> dict[str, str]:
 @app.post("/api/auth/login")
 @app.post("/api/auth/bind-device")
 def login(body: LoginRequest) -> dict[str, Any]:
-    phone = validate_indian_phone(body.username)
-    dev_id = (body.deviceId or body.device_id or "").strip()
-    if not dev_id:
-        raise HTTPException(status_code=400, detail="deviceId is required")
+    raw_user = (body.username or body.email or body.phone or "").strip()
+    phone = validate_indian_phone(raw_user)
+    dev_id = (body.deviceId or body.device_id or "default-device").strip()
 
     with get_conn() as conn:
         user = conn.execute(q("SELECT * FROM users WHERE username = ?"), (phone,)).fetchone()
