@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: ridepulse-backend
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: RIDEPULSE_SECRET
+        generateValue: true
+      - key: ADMIN_API_KEY
+        sync: false
+      - key: DATABASE_URL
+        sync: false
