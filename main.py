@@ -201,6 +201,18 @@ class LoginRequest(BaseModel):
     device_id: Optional[str] = None
 
 
+class RegisterRequest(BaseModel):
+    username: Optional[str] = None
+    phone: Optional[str] = None
+    password: str
+    deviceId: Optional[str] = None
+
+
+class PlanActivateRequest(BaseModel):
+    planId: str = "monthly_200"
+    utr: Optional[str] = None
+
+
 class CreateUserRequest(BaseModel):
     username: str
     password: str
@@ -222,6 +234,78 @@ class AckRequest(BaseModel):
 @app.get("/api/healthz")
 def healthz() -> dict[str, str]:
     return {"status": "ok", "db": "postgres" if USE_PG else "sqlite"}
+
+
+@app.post("/api/auth/register")
+def register(body: RegisterRequest) -> dict[str, Any]:
+    raw_user = (body.username or body.phone or "").strip()
+    phone = validate_indian_phone(raw_user)
+    if len(body.password) < 4:
+        raise HTTPException(status_code=400, detail="Password must be at least 4 characters")
+    dev_id = (body.deviceId or "default-device").strip()
+    now = int(time.time())
+    with get_conn() as conn:
+        existing = conn.execute(q("SELECT id FROM users WHERE username = ?"), (phone,)).fetchone()
+        if existing:
+            raise HTTPException(status_code=409, detail="Phone number already registered. Please Sign In.")
+        conn.execute(
+            q(
+                """
+                INSERT INTO users (username, password_hash, device_id, session_version, is_active, plan_expires_at, preferences_json, revision, created_at)
+                VALUES (?, ?, ?, 1, 1, 0, ?, 1, ?)
+                """
+            ),
+            (phone, hash_password(body.password), dev_id, json.dumps(DEFAULT_PREFERENCES), now),
+        )
+        conn.commit()
+        user = conn.execute(q("SELECT * FROM users WHERE username = ?"), (phone,)).fetchone()
+
+    token = create_token(user["id"], phone, dev_id, 1)
+    return {
+        "token": token,
+        "requiresPayment": True,
+        "user": {
+            "id": user["id"],
+            "username": phone,
+            "deviceId": dev_id,
+            "isActive": True,
+            "planExpiresAt": 0,
+        },
+    }
+
+
+@app.get("/api/plans")
+def list_plans() -> dict[str, Any]:
+    return {
+        "plans": [
+            {
+                "id": "monthly_200",
+                "name": "Savaari 1 Month Pass",
+                "amountInr": 200,
+                "durationDays": 30,
+                "description": "Unlimited auto-accept & area/fare filters for 30 days",
+            }
+        ]
+    }
+
+
+@app.post("/api/payments/activate")
+def activate_self_plan(body: PlanActivateRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing Bearer token")
+    payload = decode_token(authorization[len("Bearer "):].strip())
+    now = int(time.time())
+    with get_conn() as conn:
+        user = conn.execute(q("SELECT * FROM users WHERE id = ?"), (payload["sub"],)).fetchone()
+        if not user or not user["is_active"]:
+            raise HTTPException(status_code=401, detail="User inactive or not found")
+        if user["session_version"] != payload.get("sv") or user["device_id"] != payload.get("device_id"):
+            raise HTTPException(status_code=401, detail="Logged in on another device")
+        base = max(now, user["plan_expires_at"] or now)
+        new_exp = base + (30 * 86400)
+        conn.execute(q("UPDATE users SET plan_expires_at = ? WHERE id = ?"), (new_exp, user["id"]))
+        conn.commit()
+    return {"ok": True, "planExpiresAt": new_exp}
 
 
 @app.post("/api/auth/login")
