@@ -12,7 +12,7 @@ import sqlite3
 import time
 from typing import Any, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
@@ -21,6 +21,7 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 DB_PATH = os.environ.get("RIDEPULSE_DB", os.path.join(os.path.dirname(__file__), "ridepulse.db"))
 SECRET_KEY = os.environ.get("RIDEPULSE_SECRET", "change-this-secret-in-production")
 ADMIN_API_KEY = os.environ.get("ADMIN_API_KEY", "changeme-admin-key")
+RAZORPAY_WEBHOOK_SECRET = os.environ.get("RAZORPAY_WEBHOOK_SECRET", "")
 TOKEN_TTL_SECONDS = 60 * 60 * 24 * 30  # 30 days
 INDIAN_PHONE_RE = re.compile(r"^[6-9]\d{9}$")
 USE_PG = DATABASE_URL.startswith("postgres://") or DATABASE_URL.startswith("postgresql://")
@@ -67,12 +68,16 @@ def init_db() -> None:
                     session_version INTEGER NOT NULL DEFAULT 1,
                     is_active INTEGER NOT NULL DEFAULT 1,
                     plan_expires_at BIGINT,
+                    full_name TEXT DEFAULT '',
+                    location TEXT DEFAULT '',
                     preferences_json TEXT NOT NULL,
                     revision INTEGER NOT NULL DEFAULT 1,
                     created_at BIGINT NOT NULL
                 )
                 """
             )
+            conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name TEXT DEFAULT ''")
+            conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS location TEXT DEFAULT ''")
         else:
             conn.execute(
                 """
@@ -84,6 +89,8 @@ def init_db() -> None:
                     session_version INTEGER NOT NULL DEFAULT 1,
                     is_active INTEGER NOT NULL DEFAULT 1,
                     plan_expires_at INTEGER,
+                    full_name TEXT DEFAULT '',
+                    location TEXT DEFAULT '',
                     preferences_json TEXT NOT NULL,
                     revision INTEGER NOT NULL DEFAULT 1,
                     created_at INTEGER NOT NULL
@@ -95,6 +102,10 @@ def init_db() -> None:
                 conn.execute("ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1")
             if "plan_expires_at" not in cols:
                 conn.execute("ALTER TABLE users ADD COLUMN plan_expires_at INTEGER")
+            if "full_name" not in cols:
+                conn.execute("ALTER TABLE users ADD COLUMN full_name TEXT DEFAULT ''")
+            if "location" not in cols:
+                conn.execute("ALTER TABLE users ADD COLUMN location TEXT DEFAULT ''")
         conn.commit()
 
 
@@ -231,6 +242,21 @@ class AckRequest(BaseModel):
     revision: int
 
 
+class ProfileUpdateRequest(BaseModel):
+    fullName: Optional[str] = None
+    location: Optional[str] = None
+
+
+class ChangePasswordRequest(BaseModel):
+    oldPassword: str
+    newPassword: str
+
+
+class ChangePhoneRequest(BaseModel):
+    newPhone: str
+    password: str
+
+
 @app.get("/api/healthz")
 def healthz() -> dict[str, str]:
     return {"status": "ok", "db": "postgres" if USE_PG else "sqlite"}
@@ -350,6 +376,8 @@ def my_dashboard(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, 
         "user": {
             "id": user["id"],
             "username": user["username"],
+            "fullName": user.get("full_name") or "",
+            "location": user.get("location") or "",
             "deviceId": user["device_id"],
             "isActive": bool(user["is_active"]),
             "planExpiresAt": user["plan_expires_at"],
@@ -357,6 +385,68 @@ def my_dashboard(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, 
         "preferences": json.loads(user["preferences_json"]),
         "revision": user["revision"],
     }
+
+
+@app.put("/api/users/me/profile")
+def update_profile(body: ProfileUpdateRequest, user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    name = (body.fullName if body.fullName is not None else user.get("full_name") or "").strip()
+    loc = (body.location if body.location is not None else user.get("location") or "").strip()
+    with get_conn() as conn:
+        conn.execute(q("UPDATE users SET full_name = ?, location = ? WHERE id = ?"), (name, loc, user["id"]))
+        conn.commit()
+    return {"ok": True, "fullName": name, "location": loc}
+
+
+@app.post("/api/auth/change-password")
+def change_password(body: ChangePasswordRequest, user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    if not verify_password(body.oldPassword, user["password_hash"]):
+        raise HTTPException(status_code=400, detail="Current password is incorrect")
+    if len(body.newPassword) < 4:
+        raise HTTPException(status_code=400, detail="New password must be at least 4 characters")
+    with get_conn() as conn:
+        conn.execute(q("UPDATE users SET password_hash = ? WHERE id = ?"), (hash_password(body.newPassword), user["id"]))
+        conn.commit()
+    return {"ok": True}
+
+
+@app.post("/api/auth/change-phone")
+def change_phone(body: ChangePhoneRequest, user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    if not verify_password(body.password, user["password_hash"]):
+        raise HTTPException(status_code=400, detail="Password is incorrect")
+    new_phone = validate_indian_phone(body.newPhone)
+    with get_conn() as conn:
+        exists = conn.execute(q("SELECT id FROM users WHERE username = ?"), (new_phone,)).fetchone()
+        if exists:
+            raise HTTPException(status_code=409, detail="Phone number already in use")
+        conn.execute(q("UPDATE users SET username = ? WHERE id = ?"), (new_phone, user["id"]))
+        conn.commit()
+    new_token = create_token(user["id"], new_phone, user["device_id"], user["session_version"])
+    return {"ok": True, "username": new_phone, "token": new_token}
+
+
+@app.post("/api/payments/razorpay/webhook")
+async def razorpay_webhook(request: Request, x_razorpay_signature: Optional[str] = Header(default=None)) -> dict[str, Any]:
+    raw_body = await request.body()
+    if RAZORPAY_WEBHOOK_SECRET:
+        expected = hmac.new(RAZORPAY_WEBHOOK_SECRET.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+        if not x_razorpay_signature or not hmac.compare_digest(x_razorpay_signature, expected):
+            raise HTTPException(status_code=403, detail="Invalid Razorpay signature")
+    data = json.loads(raw_body.decode("utf-8"))
+    entity = data.get("payload", {}).get("payment", {}).get("entity", {})
+    contact = entity.get("contact") or entity.get("notes", {}).get("phone") or ""
+    if contact:
+        try:
+            phone = validate_indian_phone(contact)
+            now = int(time.time())
+            with get_conn() as conn:
+                u = conn.execute(q("SELECT id, plan_expires_at FROM users WHERE username = ?"), (phone,)).fetchone()
+                if u:
+                    base = max(now, u["plan_expires_at"] or now)
+                    conn.execute(q("UPDATE users SET plan_expires_at = ?, is_active = 1 WHERE id = ?"), (base + 30 * 86400, u["id"]))
+                    conn.commit()
+        except HTTPException:
+            pass
+    return {"ok": True}
 
 
 @app.get("/api/users/me/auto-accept-preferences")
